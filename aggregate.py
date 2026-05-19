@@ -119,35 +119,85 @@ def write_log(entry_type, status, summary):
         print(f"[warn] write_log: {e}")
 
 
+def chunk_for_wecom(content, max_bytes=4000):
+    """Split aggregate table into chunks, each under max_bytes (WeCom 4096 limit).
+    Returns list of markdown strings. Each chunk includes title + summary + page indicator."""
+    if len(content.encode("utf-8")) <= max_bytes:
+        return [content]
+
+    lines = content.split("\n")
+    # Fixed header: title, summary, empty line
+    title = lines[0]
+    summary = lines[1] if len(lines) > 1 else ""
+    # table header + separator
+    table_head = lines[3:5]  # |序号|股票|...|  and  |:---:|...|
+    data_rows = lines[5:]  # actual data rows
+    total = len(data_rows)
+
+    chunks = []
+    buf = []
+    page = 1
+
+    for row in data_rows:
+        row_bytes = len(("\n".join(buf + [row])).encode("utf-8"))
+        # Estimate full page: title + summary + table_head + buf + row + page indicator
+        est_header = "\n".join([title, summary, ""] + table_head)
+        est_page = f"| | **--- 第{page}页 ---** | | |"
+        est_full = est_header + "\n" + "\n".join(buf + [row]) + "\n" + est_page
+        if len(est_full.encode("utf-8")) > max_bytes and buf:
+            # flush current page
+            page_indicator = f"| | **--- 第{page}页 / 共{total}只 ---** | | |"
+            chunks.append("\n".join([title, summary, ""] + table_head + buf + [page_indicator]))
+            buf = [row]
+            page += 1
+        else:
+            buf.append(row)
+
+    # flush last page
+    if buf:
+        page_indicator = f"| | **--- 第{page}页 / 共{total}只 ---** | | |"
+        chunks.append("\n".join([title, summary, ""] + table_head + buf + [page_indicator]))
+
+    return chunks
+
+
 def send_wecom_all(webhook_urls, content):
-    """Send aggregate table to all WeCom bots."""
+    """Send aggregate table to all WeCom bots, splitting into chunks if needed."""
     from requests import post as rpost
-    payload = {"msgtype": "markdown", "markdown": {"content": content}}
+    import time
+
+    chunks = chunk_for_wecom(content)
 
     if not webhook_urls:
         write_log("aggregate", "SKIP", "no webhooks configured")
         return
 
+    total_chunks = len(chunks)
     ok_count = 0
     fail_count = 0
     for url in webhook_urls:
-        try:
-            r = rpost(url, json=payload, timeout=10)
-            r.raise_for_status()
-            j = r.json()
-            if j.get("errcode") == 0:
-                ok_count += 1
-                print(f"[wecom-agg] Sent OK ({url[-12:]})")
-            else:
+        for i, chunk in enumerate(chunks):
+            payload = {"msgtype": "markdown", "markdown": {"content": chunk}}
+            try:
+                r = rpost(url, json=payload, timeout=10)
+                r.raise_for_status()
+                j = r.json()
+                if j.get("errcode") == 0:
+                    ok_count += 1
+                    print(f"[wecom-agg] Sent chunk {i+1}/{total_chunks} OK ({url[-12:]})")
+                else:
+                    fail_count += 1
+                    print(f"[wecom-agg] Chunk {i+1}/{total_chunks} Error ({url[-12:]}): {j}")
+            except Exception as e:
                 fail_count += 1
-                print(f"[wecom-agg] Error ({url[-12:]}): {j}")
-        except Exception as e:
-            fail_count += 1
-            print(f"[wecom-agg] Failed ({url[-12:]}): {e}")
+                print(f"[wecom-agg] Chunk {i+1}/{total_chunks} Failed ({url[-12:]}): {e}")
+            # rate limit: brief pause between chunks
+            if i < len(chunks) - 1:
+                time.sleep(0.5)
 
     status = "OK" if fail_count == 0 else "PARTIAL" if ok_count > 0 else "FAIL"
     s = summary_from_table(content)
-    write_log("aggregate", status, f"{s} · {ok_count}成功/{fail_count}失败")
+    write_log("aggregate", status, f"{s} · {total_chunks}段 · {ok_count}成功/{fail_count}失败")
 
 
 def main():

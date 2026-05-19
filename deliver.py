@@ -157,7 +157,7 @@ def summary_from_findings(findings):
 def main():
     result = subprocess.run(
         [sys.executable, MONITOR],
-        capture_output=True, text=True, encoding="utf-8", timeout=30
+        capture_output=True, text=True, encoding="utf-8", timeout=300
     )
     stderr = (result.stderr or "").strip()
     if stderr:

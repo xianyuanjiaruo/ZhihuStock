@@ -54,7 +54,7 @@ def main():
 
     result = subprocess.run(
         [venv_python, script],
-        capture_output=True, text=True, encoding="utf-8", timeout=30
+        capture_output=True, text=True, encoding="utf-8", timeout=300
     )
 
     stdout = (result.stdout or "").strip()
@@ -64,6 +64,7 @@ def main():
         print(f"[stderr] {stderr}", file=sys.stderr)
 
     if not stdout or stdout in ("NO_NEW", "NO_DATA", ""):
+        print("NO_NEW_DATA")
         return
 
     if stdout in ("NO_COOKIES", "NO_USERS", "SESSION_EXPIRED",

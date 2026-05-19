@@ -31,6 +31,22 @@
     { "name": "涨停狙击手", "url_token": "zhi2oygqtzg",         "active": true, "priority": false },
     { "name": "曙光",       "url_token": "40-72-75-10",         "active": true, "priority": false },
     { "name": "扶摇直上",   "url_token": "n1wzd1l",             "active": true, "priority": false },
-    { "name": "遥遥领陷",   "url_token": "mpszrcey",            "active": true, "priority": false }
+    { "name": "遥遥领陷",   "url_token": "mpszrcey",            "active": true, "priority": false },
+    { "name": "寻牛问道",   "url_token": "f9a4uegx",             "active": true, "priority": false },
+    { "name": "价值投研",   "url_token": "1-79-18-70",           "active": true, "priority": false },
+    { "name": "操盘有道",   "url_token": "one-piece-92-79",      "active": true, "priority": false },
+    { "name": "砚边馀墨",   "url_token": "zhiwfmnyx",             "active": true, "priority": false },
+    { "name": "弗兰克",   "url_token": "72-55-54-40-32",   "active": true, "priority": false },
+    { "name": "踏龙客",   "url_token": "33379-97-26",     "active": true, "priority": false },
+    { "name": "半生知渡",   "url_token": "0gwta",           "active": true, "priority": false },
+    { "name": "观潮",     "url_token": "ndise4",            "active": true, "priority": false },
+    { "name": "悟道擒龙",   "url_token": "zhi9cybp",        "active": true, "priority": false },
+    { "name": "观势浮生",   "url_token": "1ztrug",          "active": true, "priority": false },
+    { "name": "决颂",     "url_token": "7-88-87-9",         "active": true, "priority": false },
+    { "name": "研几入微",   "url_token": "killsoccy-95",          "active": true, "priority": false },
+    { "name": "扶摇直上扶摇",   "url_token": "wclnzw",               "active": true, "priority": false },
+    { "name": "踏雪寻梅",   "url_token": "12-20-71-71",            "active": true, "priority": false },
+    { "name": "静待花开",   "url_token": "24-51-35-35-72",            "active": true, "priority": false },
+    { "name": "龙行踏绛气", "url_token": "98vlx",               "active": true, "priority": false, "note": "用户推荐添加" }
   ]
 }

@@ -19,8 +19,13 @@ USERS_FILE = os.path.join(BASE, "users.json")
 # ── Stock suffix pattern ──
 STOCK_SUFFIX = (
     "股份|科技|智能|能源|材料|医药|生物|工业|信息|电子|电力|数据|"
-    "装备|实业|建设|发展|控股|微|新材|集团|新药|光电|互联|数科|"
-    "重工|制造|汽车|证券|银行|保险|航空|航天|传媒|地产"
+    "装备|实业|建设|发展|控股|新材|集团|新药|光电|互联|数科|"
+    "重工|制造|汽车|证券|银行|保险|航空|航天|传媒|地产|"
+    "通信|网络|软件|系统|器件|电路|设备|医疗|机械|化工|"
+    "钢铁|黄金|有色|食品|饮料|服装|纺织|环保|水务|燃气|物流|"
+    "房产|百货|商贸|旅游|酒店|出版|印刷|包装|化肥|农药|"
+    "种业|牧业|渔业|矿业|资源|零部|配体|电梯|电缆|光纤|集成|芯片|"
+    "微电|华创|国微|创投|生态|园林|农牧"
 )
 
 HEADERS_TEMPLATE = {
@@ -34,6 +39,8 @@ HEADERS_TEMPLATE = {
 }
 
 BAD_PREFIXES = {
+    "关注", "观望", "感谢", "层面", "策略", "早盘", "午后",
+    "与", "是", "的", "补涨", "亿", "大唐",
     "期待", "感受", "微信", "虽然", "已经", "可以", "今天",
     "还有", "发布", "分享", "觉得", "知道", "拿到",
     "开启", "看看", "就是", "不是", "其实", "如果",
@@ -77,7 +84,7 @@ CATEGORIES = {}  # cat_name -> {"triggers": [...], "bare_kw": [...]}
 CAT_ORDER = ["买入", "卖出", "持仓", "空仓", "关注"]  # display order/priority
 for cat in CAT_ORDER:
     triggers = KEYWORDS.get(cat, DEFAULT_KEYWORDS.get(cat, []))
-    bare = [kw.replace(":", "") for kw in triggers]
+    bare = [kw.replace(":", "").replace("\uff1a", "") for kw in triggers]
     CATEGORIES[cat] = {"triggers": triggers, "bare_kw": bare}
 
 # Keep individual vars for backward compat
@@ -101,6 +108,54 @@ for cat in CAT_ORDER:
 # LOOK_PATTERNS from 关注 + 空仓 (for non-colon bare keyword matching)
 LOOK_PATTERNS = CATEGORIES.get("关注", {}).get("bare_kw", []) \
               + CATEGORIES.get("空仓", {}).get("bare_kw", [])
+
+# ── Full A-share stock name matching ──
+try:
+    from stock_list import get_stock_names_sorted
+    _sl, _name_set = get_stock_names_sorted()
+    # Sort by length descending for greedy matching
+    _sorted_names = sorted(_sl, key=lambda x: (-len(x[1]), x[1]))
+    _has_stock_list = bool(_name_set)
+    if _has_stock_list:
+        import re as _re  # silence unused warning
+except Exception:
+    _name_set = set()
+    _sorted_names = []
+    _has_stock_list = False
+
+name_pat = re.compile(r"([一-龥]{2,4})(" + STOCK_SUFFIX + r")")
+
+
+def _match_stock_names(text):
+    """Extract known A-share stock names from text. Uses full-name DB + regex fallback."""
+    if not text:
+        return []
+    found = set()
+    if _has_stock_list:
+        remaining = text
+        for name, _ in _sorted_names:
+            if name in remaining:
+                found.add(name)
+                remaining = remaining.replace(name, "\x00" * len(name), 1)
+    for m in name_pat.finditer(text):
+        candidate = m.group()
+        # A-share stock names never exceed 4 Chinese characters
+        if len(candidate) <= 4 and candidate not in found:
+            found.add(candidate)
+    return list(found)
+
+
+def _find_missing_stocks(text, already_found):
+    """Find stocks from full list not caught by regex-based classification."""
+    if not text or not _has_stock_list:
+        return []
+    result = []
+    remaining = text
+    for name, _ in _sorted_names:
+        if name in remaining and name not in already_found:
+            result.append(name)
+            remaining = remaining.replace(name, "\x00" * len(name), 1)
+    return result
 
 # ── Helpers ──
 
@@ -169,16 +224,45 @@ def is_today_ts(ts):
 # ── Stock extraction with category ──
 
 def classify_stocks(text):
-    """Extract and classify stocks by category from config.json."""
+    """
+    Extract and classify stocks by category from config.json.
+    Supports section-header propagation (出→卖出, 入→买入)
+    and strips parenthetical noise for better keyword matching.
+    """
     if not text:
         return {}
+
     text = re.sub(r"<[^>]+>", "", text)
-    name_pat = re.compile(r"([一-龥]{2,4})(" + STOCK_SUFFIX + r")")
-    segments = re.split(r"[，、。；：\s,\.!\?\n]", text)
+
+    # ── Phase 0: Pre-process ──
+    # (a) Normalize line-start section headers into inline markers
+    #     so they survive segment-splitting and propagate category to following stocks.
+    text = re.sub(
+        r'^\s*[出出][：:]?\s*(?=\n|$)',
+        '【卖出】', text, flags=re.MULTILINE
+    )
+    text = re.sub(
+        r'^\s*[入入][：:]?\s*(?=\n|$)',
+        '【买入】', text, flags=re.MULTILINE
+    )
+
+    # (b) Strip parenthetical annotations for keyword matching,
+    #     preserving stock names that appear BEFORE the parenthesis.
+    text_clean = re.sub(r'[（(][^）)]*[）)]', ' ', text)
+
+    segments = re.split(r"[，、。；\r\n,\.!\?\n]", text_clean)
+
+    VERB_PRE = {"进", "出", "新", "加", "追", "低", "清", "减", "止", "离", "抛", "建", "入"}
 
     def clean(n, c):
+        # Strip single-char verb prefixes like 进/出
+        while c and c[0] in VERB_PRE:
+            c, n = c[1:], n[1:]
         while len(c) >= 4 and c[:2] in BAD_PREFIXES:
             c, n = c[2:], n[2:]
+        # A-share stock names never exceed 4 Chinese characters; reject regex false positives
+        if len(n) > 4:
+            return None
         return n if len(c) >= 2 and c[:2] not in BAD_PREFIXES else None
 
     def guess_category(seg):
@@ -197,9 +281,20 @@ def classify_stocks(text):
     result = {cat: [] for cat in CAT_ORDER if cat in CATEGORIES}
     fallback_cat = "关注" if "关注" in result else (list(result.keys())[0] if result else "关注")
 
+    # Track current section propagated from headers like 出/入
+    current_section = None
+
     for seg in segments:
         seg = seg.strip()
         if not seg:
+            continue
+
+        # ── Section header marker? ──
+        if seg == '【卖出】':
+            current_section = '卖出'
+            continue
+        if seg == '【买入】':
+            current_section = '买入'
             continue
 
         # Phase 0: No-extract categories (e.g. 空仓 → just tag placeholder name)
@@ -216,7 +311,8 @@ def classify_stocks(text):
             if is_no_extract:
                 break
         if is_no_extract:
-            continue  # skip remaining phases for this segment
+            current_section = None
+            continue
 
         # Phase 1: After trigger keywords (highest confidence)
         for trigger, cat in CAT_TRIGGER_PAIRS:
@@ -231,6 +327,7 @@ def classify_stocks(text):
                     if cleaned and cleaned not in result.get(cat, []):
                         if cat in result:
                             result[cat].append(cleaned)
+                            current_section = None
 
         # Phase 2: LOOK_PATTERNS (bare keyword in text → fallback cat)
         for lp in LOOK_PATTERNS:
@@ -243,18 +340,29 @@ def classify_stocks(text):
                         if not already and fallback_cat in result:
                             result[fallback_cat].append(cleaned)
 
-        # Phase 3: General match with context
+        # Phase 3: General match with context or current section
         ctx_cat = guess_category(seg)
+        cat_to_use = ctx_cat if ctx_cat else (current_section if current_section else None)
         for m in name_pat.finditer(seg):
             cleaned = clean(m.group(), m.group(1))
             if not cleaned:
                 continue
-            if ctx_cat and ctx_cat in result:
-                if cleaned not in result[ctx_cat]:
-                    result[ctx_cat].append(cleaned)
+            if cat_to_use and cat_to_use in result:
+                if cleaned not in result[cat_to_use]:
+                    result[cat_to_use].append(cleaned)
             elif not any(cleaned in result[c] for c in result):
                 if fallback_cat in result:
                     result[fallback_cat].append(cleaned)
+
+    # Phase 4: Full stock list match — catch stocks missed by regex
+    all_classified = set()
+    for cat_stocks in result.values():
+        all_classified.update(cat_stocks)
+    for seg in segments:
+        for name in _find_missing_stocks(seg, all_classified):
+            if fallback_cat in result and name not in all_classified:
+                result[fallback_cat].append(name)
+                all_classified.add(name)
 
     return {k: v for k, v in result.items() if v}
 
@@ -296,6 +404,19 @@ def get_user_pins(cookies, uid, limit=5):
     if r.status_code != 200:
         return [], r.status_code
     return r.json().get("data", []), 200
+
+
+def get_article_detail(cookies, article_id):
+    """Fetch full article content from Zhuanlan API (incl. stock picks at end)."""
+    url = f"https://zhuanlan.zhihu.com/api/articles/{article_id}"
+    headers = dict(HEADERS_TEMPLATE, Cookie=cookies)
+    try:
+        r = requests.get(url, headers=headers, timeout=10)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
 
 
 def session_expired(status_code, text=""):
@@ -352,7 +473,13 @@ def main():
                 if key in state["seen"]:
                     continue
 
-                stocks = classify_stocks(title + " " + excerpt)
+                # Fetch full article content (excerpt is only ~138 chars, misses stock picks)
+                full_text = title + " " + excerpt
+                detail = get_article_detail(cookies, aid)
+                if detail and detail.get("content"):
+                    full_text += " " + re.sub(r"<[^>]+>", "", detail.get("content", ""))
+
+                stocks = classify_stocks(full_text)
                 if not stocks:
                     continue
 
