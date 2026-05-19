@@ -113,8 +113,8 @@ LOOK_PATTERNS = CATEGORIES.get("关注", {}).get("bare_kw", []) \
 try:
     from stock_list import get_stock_names_sorted
     _sl, _name_set = get_stock_names_sorted()
-    # Sort by length descending for greedy matching
-    _sorted_names = sorted(_sl, key=lambda x: (-len(x[1]), x[1]))
+    # Tuple is (code, name) from stock_list - swap to (name, code)
+    _sorted_names = sorted([(n, c) for c, n in _sl], key=lambda x: (-len(x[0]), x[0]))
     _has_stock_list = bool(_name_set)
     if _has_stock_list:
         import re as _re  # silence unused warning
@@ -226,8 +226,7 @@ def is_today_ts(ts):
 def classify_stocks(text):
     """
     Extract and classify stocks by category from config.json.
-    Supports section-header propagation (出→卖出, 入→买入)
-    and strips parenthetical noise for better keyword matching.
+    Supports section-header propagation and cross-segment trigger association.
     """
     if not text:
         return {}
@@ -235,8 +234,6 @@ def classify_stocks(text):
     text = re.sub(r"<[^>]+>", "", text)
 
     # ── Phase 0: Pre-process ──
-    # (a) Normalize line-start section headers into inline markers
-    #     so they survive segment-splitting and propagate category to following stocks.
     text = re.sub(
         r'^\s*[出出][：:]?\s*(?=\n|$)',
         '【卖出】', text, flags=re.MULTILINE
@@ -245,28 +242,24 @@ def classify_stocks(text):
         r'^\s*[入入][：:]?\s*(?=\n|$)',
         '【买入】', text, flags=re.MULTILINE
     )
-
-    # (b) Strip parenthetical annotations for keyword matching,
-    #     preserving stock names that appear BEFORE the parenthesis.
-    text_clean = re.sub(r'[（(][^）)]*[）)]', ' ', text)
+    text_clean = re.sub(r"[（(][^）)]*[）)]", " ", text)
+    # Normalize full-width colon to half-width for consistent trigger matching
+    text_clean = text_clean.replace("：", ":")
 
     segments = re.split(r"[，、。；\r\n,\.!\?\n]", text_clean)
 
     VERB_PRE = {"进", "出", "新", "加", "追", "低", "清", "减", "止", "离", "抛", "建", "入"}
 
     def clean(n, c):
-        # Strip single-char verb prefixes like 进/出
         while c and c[0] in VERB_PRE:
             c, n = c[1:], n[1:]
         while len(c) >= 4 and c[:2] in BAD_PREFIXES:
             c, n = c[2:], n[2:]
-        # A-share stock names never exceed 4 Chinese characters; reject regex false positives
         if len(n) > 4:
             return None
         return n if len(c) >= 2 and c[:2] not in BAD_PREFIXES else None
 
     def guess_category(seg):
-        """Return category name for a segment based on bare keyword match."""
         for cat in CAT_ORDER:
             if cat in CAT_BARE_KW:
                 for kw in CAT_BARE_KW[cat]:
@@ -274,22 +267,44 @@ def classify_stocks(text):
                         return cat
         return None
 
-    # Categories that don't extract stock names (state-only)
     NO_EXTRACT_CATS = {"空仓"}
-
-    # Build result dict dynamically from config categories
     result = {cat: [] for cat in CAT_ORDER if cat in CATEGORIES}
     fallback_cat = "关注" if "关注" in result else (list(result.keys())[0] if result else "关注")
 
-    # Track current section propagated from headers like 出/入
     current_section = None
+
+    # ── Phase 0.5: Sentence-level pre-scan ──
+    # Uses sentence boundaries, not commas, so trigger words connect with all
+    # stock names in the same sentence. Handles "持有：雷赛智能，北方华创".
+    sent_boundary = re.compile(r'[。！？；\n;]+')
+    for sentence in sent_boundary.split(text_clean):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        sent_cat = None
+        for trigger, cat in CAT_TRIGGER_PAIRS:
+            if cat in NO_EXTRACT_CATS:
+                continue
+            if trigger in sentence:
+                sent_cat = cat
+                break
+        if sent_cat is None:
+            continue
+        for name in _find_missing_stocks(sentence, set()):
+            if name not in result.get(sent_cat, []):
+                if sent_cat in result:
+                    result[sent_cat].append(name)
+        for m in name_pat.finditer(sentence):
+            cleaned = clean(m.group(), m.group(1))
+            if cleaned and cleaned not in result.get(sent_cat, []):
+                if sent_cat in result:
+                    result[sent_cat].append(cleaned)
 
     for seg in segments:
         seg = seg.strip()
         if not seg:
             continue
 
-        # ── Section header marker? ──
         if seg == '【卖出】':
             current_section = '卖出'
             continue
@@ -297,7 +312,7 @@ def classify_stocks(text):
             current_section = '买入'
             continue
 
-        # Phase 0: No-extract categories (e.g. 空仓 → just tag placeholder name)
+        # Phase 0: No-extract categories
         is_no_extract = False
         for cat in NO_EXTRACT_CATS:
             if cat in CAT_BARE_KW:
@@ -314,22 +329,23 @@ def classify_stocks(text):
             current_section = None
             continue
 
-        # Phase 1: After trigger keywords (highest confidence)
+        # Phase 1: Trigger keyword -> scan entire segment for stocks
         for trigger, cat in CAT_TRIGGER_PAIRS:
             if cat in NO_EXTRACT_CATS:
                 continue
             if trigger in seg:
-                idx = seg.find(trigger)
-                after = seg[idx + len(trigger):].strip()
-                after = re.sub(r"^(?:还是|的|一支|一个|一下|了|继续|坐等|也是|继续|就)", "", after)
-                for m in name_pat.finditer(after):
+                for m in name_pat.finditer(seg):
                     cleaned = clean(m.group(), m.group(1))
-                    if cleaned and cleaned not in result.get(cat, []):
-                        if cat in result:
-                            result[cat].append(cleaned)
-                            current_section = None
+                    if cleaned:
+                        for c in list(result.keys()):
+                            if c != cat and cleaned in result.get(c, []):
+                                result[c].remove(cleaned)
+                        if cleaned not in result.get(cat, []):
+                            if cat in result:
+                                result[cat].append(cleaned)
+                                current_section = None
 
-        # Phase 2: LOOK_PATTERNS (bare keyword in text → fallback cat)
+        # Phase 2: LOOK_PATTERNS
         for lp in LOOK_PATTERNS:
             if lp in seg:
                 after = seg[seg.find(lp) + len(lp):]
@@ -340,7 +356,7 @@ def classify_stocks(text):
                         if not already and fallback_cat in result:
                             result[fallback_cat].append(cleaned)
 
-        # Phase 3: General match with context or current section
+        # Phase 3: General match with dedup
         ctx_cat = guess_category(seg)
         cat_to_use = ctx_cat if ctx_cat else (current_section if current_section else None)
         for m in name_pat.finditer(seg):
@@ -348,13 +364,16 @@ def classify_stocks(text):
             if not cleaned:
                 continue
             if cat_to_use and cat_to_use in result:
+                for c in list(result.keys()):
+                    if c != cat_to_use and cleaned in result.get(c, []):
+                        result[c].remove(cleaned)
                 if cleaned not in result[cat_to_use]:
                     result[cat_to_use].append(cleaned)
             elif not any(cleaned in result[c] for c in result):
                 if fallback_cat in result:
                     result[fallback_cat].append(cleaned)
 
-    # Phase 4: Full stock list match — catch stocks missed by regex
+    # Phase 4: Full stock list match
     all_classified = set()
     for cat_stocks in result.values():
         all_classified.update(cat_stocks)
@@ -363,6 +382,24 @@ def classify_stocks(text):
             if fallback_cat in result and name not in all_classified:
                 result[fallback_cat].append(name)
                 all_classified.add(name)
+
+    # Phase 4b: Reclassify fallback stocks by sentence-level trigger
+    if fallback_cat in result and result.get(fallback_cat):
+        sent_boundary = re.compile(r"[\u3002\uff01\uff1f\uff1b\n;]+")
+        for stock in list(result[fallback_cat]):
+            for sent in sent_boundary.split(text):
+                if stock in sent:
+                    sent_cat = None
+                    for trigger, cat in CAT_TRIGGER_PAIRS:
+                        if cat in NO_EXTRACT_CATS:
+                            continue
+                        if trigger in sent:
+                            sent_cat = cat
+                            break
+                    if sent_cat and sent_cat in result:
+                        result[sent_cat].append(stock)
+                        result[fallback_cat].remove(stock)
+                    break
 
     return {k: v for k, v in result.items() if v}
 
