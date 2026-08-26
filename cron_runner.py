@@ -5,8 +5,10 @@ cron_runner.py — Cron entry point for zhihuStock.
 Self-locating, reads all paths from config.json.
 Cron job only needs to call this one script.
 Usage:
-    python cron_runner.py monitor     → runs deliver.py
-    python cron_runner.py aggregate   → runs aggregate.py
+    python cron_runner.py monitor       → runs deliver.py
+    python cron_runner.py aggregate     → runs aggregate.py
+    python cron_runner.py hot_stocks    → runs hot_stocks.py
+    python cron_runner.py daily_review  → runs daily_review.py
 """
 
 import os, sys, json, subprocess
@@ -39,8 +41,10 @@ def main():
         pending_dir = os.path.normpath(os.path.join(project_root, pending_dir))
 
     script_map = {
-        "monitor":   os.path.join(project_root, "deliver.py"),
-        "aggregate": os.path.join(project_root, "aggregate.py"),
+        "monitor":    os.path.join(project_root, "deliver.py"),
+        "aggregate":  os.path.join(project_root, "aggregate.py"),
+        "hot_stocks": os.path.join(project_root, "hot_stocks.py"),
+        "daily_review": os.path.join(project_root, "daily_review.py"),
     }
 
     script = script_map.get(target)
@@ -53,7 +57,7 @@ def main():
         venv_python = sys.executable  # fallback to system python
 
     result = subprocess.run(
-        [venv_python, script],
+        [venv_python, script, "--html"],
         capture_output=True, text=True, encoding="utf-8", timeout=300
     )
 
@@ -71,7 +75,7 @@ def main():
                   "ERROR:") or stdout.startswith("[Error]"):
         # Write error to pending
         os.makedirs(pending_dir, exist_ok=True)
-        pending_file = os.path.join(pending_dir, "pending_notify.txt" if target == "monitor" else "pending_aggregate.txt")
+        pending_file = os.path.join(pending_dir, "pending_notify.txt" if target == "monitor" else "pending_hot_stocks.txt" if target == "hot_stocks" else "pending_aggregate.txt")
         with open(pending_file, "w", encoding="utf-8") as f:
             f.write(stdout)
         return
@@ -80,6 +84,8 @@ def main():
     os.makedirs(pending_dir, exist_ok=True)
     if target == "monitor":
         pending_file = os.path.join(pending_dir, "pending_notify.txt")
+    elif target == "hot_stocks":
+        pending_file = os.path.join(pending_dir, "pending_hot_stocks.txt")
     else:
         pending_file = os.path.join(pending_dir, "pending_aggregate.txt")
 

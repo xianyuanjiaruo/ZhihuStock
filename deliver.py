@@ -6,7 +6,7 @@ Reads config.json for WeCom webhook, pushes new findings to WeCom.
 Also writes to pending_notify.txt for heartbeat fallback.
 """
 
-import subprocess, sys, os, json
+import subprocess, sys, os, json, time
 from datetime import datetime, timezone, timedelta
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -81,10 +81,47 @@ def format_markdown(findings):
     return md
 
 
+def chunk_for_wecom(content, max_bytes=4000):
+    """Split markdown into chunks under max_bytes (WeCom 4096 limit).
+    Same logic as aggregate.py / hot_stocks.py."""
+    if len(content.encode("utf-8")) <= max_bytes:
+        return [content]
+
+    lines = content.split("\n")
+    title = lines[0]
+    # keep first few header lines, chunk the rest
+    head = []
+    body = lines[:]
+    for i, l in enumerate(lines):
+        if i > 0 and (l.startswith(">") or l == "" or l.startswith("---")):
+            head.append(l)
+        elif i > 0 and not (l.startswith(">") or l == "" or l.startswith("---")):
+            body = lines[i:]
+            break
+    total = len([l for l in body if l.strip()])
+
+    chunks = []
+    buf = []
+    page = 1
+    for row in body:
+        est = "\n".join([title] + head + buf + [row])
+        if len(est.encode("utf-8")) > max_bytes and buf:
+            page_indicator = f"\n--- 第{page}页 / 共{total}条 ---"
+            chunks.append("\n".join([title] + head + buf + [page_indicator]))
+            buf = [row]
+            page += 1
+        else:
+            buf.append(row)
+    if buf:
+        page_indicator = f"\n--- 第{page}页 / 共{total}条 ---"
+        chunks.append("\n".join([title] + head + buf + [page_indicator]))
+    return chunks
+
+
 def send_wecom_all(webhook_urls, findings):
-    """Send formatted markdown to all WeCom bots."""
+    """Send formatted markdown to all WeCom bots, chunking if too long."""
     md = format_markdown(findings)
-    payload = {"msgtype": "markdown", "markdown": {"content": md}}
+    chunks = chunk_for_wecom(md)
 
     if not webhook_urls:
         write_log("monitor", "SKIP", "no webhooks configured")
@@ -93,24 +130,28 @@ def send_wecom_all(webhook_urls, findings):
     ok_count = 0
     fail_count = 0
     for url in webhook_urls:
-        try:
-            import requests
-            r = requests.post(url, json=payload, timeout=10)
-            r.raise_for_status()
-            result = r.json()
-            if result.get("errcode") != 0:
-                print(f"[wecom] Error ({url[-12:]}): {result}")
+        for i, chunk in enumerate(chunks):
+            payload = {"msgtype": "markdown", "markdown": {"content": chunk}}
+            try:
+                import requests
+                r = requests.post(url, json=payload, timeout=10)
+                r.raise_for_status()
+                result = r.json()
+                if result.get("errcode") != 0:
+                    print(f"[wecom] Error ({url[-12:]}): {result}")
+                    fail_count += 1
+                else:
+                    ok_count += 1
+                    print(f"[wecom] Sent chunk {i+1}/{len(chunks)} OK ({url[-12:]})")
+            except Exception as e:
+                print(f"[wecom] Failed ({url[-12:]}): {e}")
                 fail_count += 1
-            else:
-                ok_count += 1
-                print(f"[wecom] Sent OK ({url[-12:]})")
-        except Exception as e:
-            print(f"[wecom] Failed ({url[-12:]}): {e}")
-            fail_count += 1
+            if i < len(chunks) - 1:
+                time.sleep(0.5)
 
     status = "OK" if fail_count == 0 else "PARTIAL" if ok_count > 0 else "FAIL"
     summary = summary_from_findings(findings)
-    write_log("monitor", status, f"{summary} · {ok_count}成功/{fail_count}失败")
+    write_log("monitor", status, f"{summary} · {len(chunks)}段 · {ok_count}成功/{fail_count}失败")
 
 
 def handle_output(output):

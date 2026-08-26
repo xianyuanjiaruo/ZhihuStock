@@ -45,8 +45,9 @@ def fetch_from_sina():
             for item in data:
                 code = str(item.get("code", "")).strip()
                 name = str(item.get("name", "")).strip()
-                # Clean stock names: remove *ST prefix, whitespace
-                name = name.replace("*ST", "").replace("\u00a0", "").replace(" ", "").strip()
+                # Clean stock names: preserve *ST prefix (avoids false positives for common words)
+                # Only normalize whitespace
+                name = name.replace("\u00a0", "").replace(" ", "").strip()
                 if code and name:
                     all_stocks.append((code, name))
             if len(data) < 50:
@@ -130,18 +131,18 @@ def extract_stock_names(text):
     if name_set:
         # Try matching known stock names (longer names first)
         remaining = text
-        # Sort stock names by length descending for greedy matching
-        for name, code in sorted_list:
+        for code, name in sorted_list:  # sorted_list is [(code, name), ...]
             if name in remaining:
                 found.add(name)
                 # Remove this match from remaining to avoid overlapping matches
                 remaining = remaining.replace(name, "\x00" * len(name), 1)
 
-    # Fallback: suffix regex for any stocks not in the list
-    for m in RE_SUFFIX.finditer(text):
-        name = m.group()
-        if len(name) <= 6:  # reasonable stock name length
-            found.add(name)
+    # Fallback: suffix regex — only accept if the name is in the real stock list
+    if name_set:
+        for m in RE_SUFFIX.finditer(text):
+            name = m.group()
+            if len(name) <= 6 and name in name_set:
+                found.add(name)
 
     return list(found)
 

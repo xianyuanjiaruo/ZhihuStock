@@ -75,7 +75,27 @@ zhihuStock.venv\Scripts\pip install requests
 
 ### 6. ✅ 启动！
 
-**方式 A：安装定时任务（推荐，一劳永逸）**
+**方式 A：便携启动器（推荐 🏆）**
+
+**换机迁移首选**——自动检测 Python、创建虚拟环境、安装依赖：
+
+```bash
+startup.bat         # 交互菜单
+python startup.py   # 同上（带颜色高亮）
+```
+
+子命令（无需菜单，一键直跑）：
+
+```bash
+python startup.py full       # 检测 + 推送 + 汇总
+python startup.py monitor     # 仅监控
+python startup.py aggregate   # 仅汇总
+python startup.py hot         # 热点股票榜
+python startup.py setup       # 环境诊断
+python startup.py check       # 快速检测环境
+```
+
+**方式 B：安装定时任务（一劳永逸）**
 
 ```bash
 # 右键 → 管理员运行
@@ -84,9 +104,7 @@ install_scheduler.bat
 
 搞定，此后每天自动轮询。
 
-**方式 B：每日手动启动**
-
-不需要常驻定时任务，每天双击运行一次：
+**方式 C：每日手动启动**
 
 ```bash
 start.bat
@@ -94,7 +112,7 @@ start.bat
 
 会自动检测最新博文 + 生成当日汇总表。
 
-**方式 C：手动测试**
+**方式 D：手动测试**
 
 ```bash
 run_monitor.bat      # 仅检测
@@ -170,11 +188,20 @@ uninstall_scheduler.bat
 
 ```bash
 # 1) 复制整个 zhihuStock 目录到新机器
-# 2) 编辑 config.json，修改 project_root
-# 3) python setup.py              # 环境检查
-# 4) install_scheduler.bat        # 重新注册任务
-# 5) 重新导出 Cookie
+# 2) 双击 startup.bat，或用命令行运行：
+       python startup.py
+#    自动检测 Python、重建虚拟环境、安装依赖
+# 3) 选择菜单中「环境诊断」确认一切 OK
+# 4) 若 Cookie 过期，重新导出
+# 5) 安装定时任务：菜单选项 5，或管理员运行
+       install_scheduler.bat
 ```
+
+> **便携启动器（startup.bat / startup.py）设计理念：**
+> - 换机后只需复制目录 + 双击运行，其余全部自动完成
+> - 自动检测 Python 安装路径（PATH / 常见安装目录）
+> - 虚拟环境指向的 Python 路径变更后自动重建
+> - 运行时无任何外部依赖（仅调用系统资源）
 
 ---
 

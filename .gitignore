@@ -7,3 +7,23 @@ zhihuStock.venv/
 zhihu_cookies.json
 monitor_state.json
 pending/
+startup.bat
+
+startup.py
+
+# ── 运行时产物（不入库）──
+wecomlog/
+output/
+pending_aggregate.txt
+pending_notify.txt
+pending_daily_review.txt
+pending_hot_stocks.txt
+aggregate_*.json
+aggregate_*.txt
+cron_*.txt
+cron_*.tmp
+cron_stderr.txt
+last_monitor_output.txt
+_*.py
+_*.ps1
+

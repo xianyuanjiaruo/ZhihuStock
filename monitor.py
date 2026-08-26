@@ -16,6 +16,9 @@ COOKIE_FILE = os.path.join(BASE, "zhihu_cookies.json")
 STATE_FILE = os.path.join(BASE, "monitor_state.json")
 USERS_FILE = os.path.join(BASE, "users.json")
 
+# ── Inactivity auto-removal ──
+INACTIVE_DAYS = 30  # consecutive days without any content → auto-deactivate
+
 # ── Stock suffix pattern ──
 STOCK_SUFFIX = (
     "股份|科技|智能|能源|材料|医药|生物|工业|信息|电子|电力|数据|"
@@ -51,6 +54,10 @@ BAD_PREFIXES = {
     "什么", "怎样", "过来", "进去", "上去", "下来", "出来",
     "回到", "进入", "应该", "能够", "可能",
     "格局", "盘讲", "讲的", "和高", "进东",
+    # ── Stock-suffix false positives (industry/description terms matched by regex) ──
+    "底部", "主营", "消费", "高位", "能源", "机会",
+    "关键", "最近", "走的", "资源", "相关", "单车",
+    "又是", "亿元", "主投", "底部",
 }
 
 # ── Default category keywords (used when config.json has no keywords section) ──
@@ -139,8 +146,8 @@ def _match_stock_names(text):
                 remaining = remaining.replace(name, "\x00" * len(name), 1)
     for m in name_pat.finditer(text):
         candidate = m.group()
-        # A-share stock names never exceed 4 Chinese characters
-        if len(candidate) <= 4 and candidate not in found:
+        # Only accept suffix regex matches that are in the real stock list
+        if len(candidate) <= 4 and candidate not in found and _is_real_stock(candidate):
             found.add(candidate)
     return list(found)
 
@@ -156,6 +163,17 @@ def _find_missing_stocks(text, already_found):
             result.append(name)
             remaining = remaining.replace(name, "\x00" * len(name), 1)
     return result
+
+
+def _is_real_stock(name):
+    """Validate a candidate stock name against the real A-share stock list.
+    Returns True if it's a known stock, or if no stock list is available (allow through).
+    """
+    if not name:
+        return False
+    if not _has_stock_list:
+        return True  # no reference list, let it through
+    return name in _name_set
 
 # ── Helpers ──
 
@@ -200,8 +218,13 @@ def load_cookies():
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"seen": {}, "today": ""}
+            state = json.load(f)
+        if "last_active" not in state:
+            state["last_active"] = {}
+        if "last_cleanup_check" not in state:
+            state["last_cleanup_check"] = ""
+        return state
+    return {"seen": {}, "today": "", "last_active": {}, "last_cleanup_check": ""}
 
 
 def save_state(state):
@@ -296,7 +319,7 @@ def classify_stocks(text):
                     result[sent_cat].append(name)
         for m in name_pat.finditer(sentence):
             cleaned = clean(m.group(), m.group(1))
-            if cleaned and cleaned not in result.get(sent_cat, []):
+            if cleaned and cleaned not in result.get(sent_cat, []) and _is_real_stock(cleaned):
                 if sent_cat in result:
                     result[sent_cat].append(cleaned)
 
@@ -336,7 +359,7 @@ def classify_stocks(text):
             if trigger in seg:
                 for m in name_pat.finditer(seg):
                     cleaned = clean(m.group(), m.group(1))
-                    if cleaned:
+                    if cleaned and _is_real_stock(cleaned):
                         for c in list(result.keys()):
                             if c != cat and cleaned in result.get(c, []):
                                 result[c].remove(cleaned)
@@ -351,7 +374,7 @@ def classify_stocks(text):
                 after = seg[seg.find(lp) + len(lp):]
                 for m in name_pat.finditer(after):
                     cleaned = clean(m.group(), m.group(1))
-                    if cleaned:
+                    if cleaned and _is_real_stock(cleaned):
                         already = any(cleaned in result[c] for c in result)
                         if not already and fallback_cat in result:
                             result[fallback_cat].append(cleaned)
@@ -361,7 +384,7 @@ def classify_stocks(text):
         cat_to_use = ctx_cat if ctx_cat else (current_section if current_section else None)
         for m in name_pat.finditer(seg):
             cleaned = clean(m.group(), m.group(1))
-            if not cleaned:
+            if not cleaned or not _is_real_stock(cleaned):
                 continue
             if cat_to_use and cat_to_use in result:
                 for c in list(result.keys()):
@@ -425,7 +448,7 @@ def format_stocks(stocks_dict):
 
 # ── API calls ──
 
-def get_user_articles(cookies, uid, limit=5):
+def get_user_articles(cookies, uid, limit=20):
     url = f"https://www.zhihu.com/api/v4/members/{uid}/articles?limit={limit}"
     headers = dict(HEADERS_TEMPLATE, Cookie=cookies)
     r = requests.get(url, headers=headers, timeout=10)
@@ -434,7 +457,7 @@ def get_user_articles(cookies, uid, limit=5):
     return r.json().get("data", []), 200
 
 
-def get_user_pins(cookies, uid, limit=5):
+def get_user_pins(cookies, uid, limit=20):
     url = f"https://www.zhihu.com/api/v4/members/{uid}/pins?limit={limit}"
     headers = dict(HEADERS_TEMPLATE, Cookie=cookies)
     r = requests.get(url, headers=headers, timeout=10)
@@ -467,7 +490,46 @@ def session_expired(status_code, text=""):
 
 # ── Main ──
 
+def format_cached_summary(state):
+    """Show a summary of today's cached content instead of just NO_NEW."""
+    seen = state.get("seen", {})
+    today = state.get("today", "")
+    if not seen or not today:
+        return None
+
+    now = datetime.now(timezone(timedelta(hours=8)))
+    today_local = now.strftime("%Y-%m-%d")
+    if today != today_local:
+        return None
+
+    total_items = len(seen)
+    articles = sum(1 for k in seen if ":article:" in k)
+    pins = sum(1 for k in seen if ":pin:" in k)
+    with_stocks = sum(1 for e in seen.values() if e.get("has_stocks"))
+    unique_users = len(set(k.split(":", 1)[0] for k in seen))
+
+    # Count unique stocks
+    all_stocks = set()
+    for entry in seen.values():
+        for cat, names in entry.get("stocks", {}).items():
+            if isinstance(names, list):
+                all_stocks.update(n for n in names if n != "空仓")
+
+    lines = [
+        f"📊 今日扫描摘要 ({today})",
+        f"  博主: {unique_users} 位 | 内容: {total_items} 条 ({articles} 文章 + {pins} 想法)",
+        f"  含股票: {with_stocks} 条 | 提取个股: {len(all_stocks)} 只",
+        f"  (运行 --force 可重新扫描所有内容)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def main():
+    # ── Handle --force: re-scan all today's content ──
+    force_rescan = "--force" in sys.argv
+    if force_rescan:
+        sys.argv = [a for a in sys.argv if a != "--force"]
+
     cookies = load_cookies()
     if not cookies:
         print("NO_COOKIES")
@@ -478,24 +540,49 @@ def main():
     need_cookie_refresh = False
     today = today_str()
 
-    if state.get("today") != today:
+    if state.get("today") != today or force_rescan:
         state["seen"] = {}
         state["today"] = today
         save_state(state)
+        if force_rescan:
+            print(f"[Info] 强制重新扫描 {today} 的所有内容\n")
+        # 新的一天，清理昨日残留的推送文件
+        pending_file = os.path.join(BASE, "pending", "pending_notify.txt")
+        try:
+            if os.path.exists(pending_file):
+                open(pending_file, "w", encoding="utf-8").close()
+        except Exception:
+            pass
 
     active_users = load_users()
     if not active_users:
         print("NO_USERS")
         return
 
+    api_fail_count = 0
+    api_ok_count = 0
+    all_seen_count = 0
+
     for user_name, uid, is_priority in active_users:
+        user_ok = True
         try:
             articles, code_a = get_user_articles(cookies, uid)
             if session_expired(code_a, str(articles)):
                 need_cookie_refresh = True
+                api_fail_count += 1
                 continue
 
-            pins, _ = get_user_pins(cookies, uid)
+            pins, code_p = get_user_pins(cookies, uid)
+
+            if code_a != 200 or code_p != 200:
+                user_ok = False
+
+            # ── Track last active date for inactivity cleanup ──
+            if code_a == 200:
+                has_today = any(is_today_ts(a.get("created", 0)) for a in articles) or \
+                            any(is_today_ts(p.get("created", 0)) for p in pins)
+                if has_today:
+                    state["last_active"][uid] = today
 
             for art in articles:
                 title = art.get("title", "")
@@ -517,16 +604,19 @@ def main():
                     full_text += " " + re.sub(r"<[^>]+>", "", detail.get("content", ""))
 
                 stocks = classify_stocks(full_text)
-                if not stocks:
-                    continue
+                has_stocks = bool(stocks)
+                all_seen_count += 1
 
                 entry = {
                     "type": "article", "title": title,
-                    "stocks": stocks, "created": created,
+                    "stocks": stocks if has_stocks else {},
+                    "created": created,
                     "excerpt": excerpt[:200], "priority": is_priority,
+                    "has_stocks": has_stocks,
                 }
                 state["seen"][key] = entry
-                new_findings.append((user_name, entry))
+                if has_stocks:
+                    new_findings.append((user_name, entry))
 
             for pin in pins:
                 cl = pin.get("content", [])
@@ -546,19 +636,34 @@ def main():
                     continue
 
                 stocks = classify_stocks(text)
-                if not stocks:
-                    continue
+                has_stocks = bool(stocks)
+                all_seen_count += 1
 
                 entry = {
                     "type": "pin", "title": text[:80],
-                    "stocks": stocks, "created": created,
+                    "stocks": stocks if has_stocks else {},
+                    "created": created,
                     "excerpt": text[:200], "priority": is_priority,
+                    "has_stocks": has_stocks,
                 }
                 state["seen"][key] = entry
-                new_findings.append((user_name, entry))
+                if has_stocks:
+                    new_findings.append((user_name, entry))
 
         except Exception as e:
             print(f"[Error] {user_name}: {e}", file=sys.stderr)
+            user_ok = False
+
+        if user_ok:
+            api_ok_count += 1
+        else:
+            api_fail_count += 1
+
+    # ── Run cleanup for inactive users (once per day) ──
+    deactivated = []
+    if state.get("last_cleanup_check", "") != today:
+        deactivated = _cleanup_inactive_users(state, active_users)
+        state["last_cleanup_check"] = today
 
     save_state(state)
 
@@ -566,10 +671,18 @@ def main():
         print("SESSION_EXPIRED")
         return
 
-    if not new_findings:
-        print("NO_NEW")
+    if not new_findings and not deactivated:
+        summary = format_cached_summary(state)
+        if summary:
+            # Summary goes to stderr (visible in interactive runs, ignored by cron pipeline)
+            print(summary, file=sys.stderr)
+            print("NO_NEW")
+        else:
+            print("NO_NEW")
         return
 
+    # 按时间倒序输出（最新在前）
+    new_findings.sort(key=lambda x: x[1]["created"], reverse=True)
     for user_name, post in new_findings:
         kind = "📄 文章" if post["type"] == "article" else "💡 想法"
         date_str = datetime.fromtimestamp(
@@ -582,7 +695,75 @@ def main():
         print(f"  {stocks_line}")
         print()
 
-    print(f"--- {len(new_findings)} 条新发现 ---")
+    if deactivated:
+        print("📋 博主状态更新")
+        print("---")
+        for name, uid, last in deactivated:
+            print(f"  🔴 {name} → 已自动停用（{INACTIVE_DAYS}天无更新，上次活跃 {last}）")
+        print()
+
+    parts = []
+    if new_findings:
+        parts.append(f"{len(new_findings)} 条新发现")
+    if all_seen_count > 0:
+        parts.append(f"{all_seen_count} 条总处理")
+    if deactivated:
+        parts.append(f"{len(deactivated)} 位博主停用")
+    if api_fail_count > 0:
+        parts.append(f"{api_fail_count} 位请求失败")
+    print(f"--- {' · '.join(parts)} ---")
+
+
+def _cleanup_inactive_users(state, active_users):
+    """
+    Check for users inactive for INACTIVE_DAYS consecutive days.
+    Deactivates them in users.json (active: false), preserves entry for recovery.
+    Returns list of (name, url_token, last_active_date) for deactivated users.
+    """
+    last_active = state.get("last_active", {})
+    today = today_str()
+    now_date = datetime.now(timezone(timedelta(hours=8))).date()
+
+    deactivated = []
+    for user_name, uid, _ in active_users:
+        last = last_active.get(uid, "")
+        if not last:
+            continue  # no tracking data yet (newly added user)
+        try:
+            last_date = datetime.strptime(last, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            continue
+        days_inactive = (now_date - last_date).days
+        if days_inactive >= INACTIVE_DAYS:
+            deactivated.append((user_name, uid, last))
+
+    if not deactivated:
+        return []
+
+    # Mark users as inactive in users.json
+    try:
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            user_data = json.load(f)
+
+        for name, uid, last in deactivated:
+            for u in user_data.get("users", []):
+                if u.get("url_token") == uid and u.get("active", True):
+                    u["active"] = False
+                    note = u.get("note", "")
+                    removal_note = f"自动停用（{today}，{INACTIVE_DAYS}天无更新）"
+                    u["note"] = f"{note}; {removal_note}" if note else removal_note
+                    break
+
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(user_data, f, ensure_ascii=False, indent=2)
+
+        print(f"[Cleanup] 已停用 {len(deactivated)} 位博主：{', '.join(n for n,_,_ in deactivated)}",
+              file=sys.stderr)
+
+    except Exception as e:
+        print(f"[Cleanup Error] 停用写入失败: {e}", file=sys.stderr)
+
+    return deactivated
 
 
 if __name__ == "__main__":

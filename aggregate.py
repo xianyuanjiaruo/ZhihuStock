@@ -5,7 +5,7 @@ aggregate.py — Hourly summary of today's stock picks.
 Reads monitor_state.json, aggregates by stock, outputs table.
 """
 
-import json, os
+import json, os, sys
 from datetime import datetime, timezone, timedelta
 from collections import defaultdict
 
@@ -119,6 +119,30 @@ def write_log(entry_type, status, summary):
         print(f"[warn] write_log: {e}")
 
 
+def wrap_collapsible(plain_md):
+    """Wrap markdown table in HTML <details> for webchat/heartbeat.
+    Extracts the title line as summary, the rest as collapsible content."""
+    lines = plain_md.strip().split("\n")
+    if not lines:
+        return plain_md
+    title = lines[0].lstrip("# ")  # "📊 今日股票汇总 (14:30)"
+    # Collect summary lines (lines starting with >)
+    summary_parts = []
+    body_start = 0
+    for i, line in enumerate(lines):
+        if line.startswith(">"):
+            summary_parts.append(line.lstrip("> "))
+        elif line == "":
+            continue
+        elif not line.startswith(">") and i > 0:
+            body_start = i
+            break
+    summary_suffix = " · ".join(summary_parts) if summary_parts else ""
+    summary_text = f"{title} — {summary_suffix}" if summary_suffix else title
+    body = "\n".join(lines[body_start:])
+    return f"<details>\n<summary>{summary_text}</summary>\n\n{body}\n\n</details>"
+
+
 def chunk_for_wecom(content, max_bytes=4000):
     """Split aggregate table into chunks, each under max_bytes (WeCom 4096 limit).
     Returns list of markdown strings. Each chunk includes title + summary + page indicator."""
@@ -207,15 +231,21 @@ def main():
         return
 
     table = format_table(rows)
-    print(table)
 
-    # Push to WeCom if configured
+    # Push plain Markdown to WeCom (WeCom doesn't support HTML tags)
     config = load_config()
     webhooks = config.get("wecom_webhooks", [])
     if webhooks and config.get("push_enabled", True):
         send_wecom_all(webhooks, table)
     else:
         write_log("aggregate", "SKIP", "push disabled or no webhooks")
+
+    # Output collapsible version to stdout (for pending file → webchat)
+    collapsible = "--html" in sys.argv or "--collapsible" in sys.argv
+    if collapsible:
+        print(wrap_collapsible(table))
+    else:
+        print(table)
 
 
 def summary_from_table(content):

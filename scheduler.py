@@ -83,8 +83,8 @@ def main():
         sys.exit(1)
 
     result = subprocess.run(
-        [venv_python, script],
-        capture_output=True, text=True, encoding="utf-8", timeout=30
+        [venv_python, script, "--html"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300
     )
 
     stdout = (result.stdout or "").strip()
